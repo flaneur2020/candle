@@ -8,8 +8,41 @@ use cudarc::driver::{CudaSlice, CudaStream, CudaView, DevicePtr, PushKernelArg, 
 
 #[derive(Clone, Debug)]
 struct PaddedCudaSlice {
-    inner: CudaSlice<u8>,
+    /// The allocation these bytes live in. Shared, so a storage can be a *range* of another one
+    /// (`QCudaStorage::borrow_from`): that is how the expert cache lends its VRAM to the prefill stream without a
+    /// copy, and why the owner is an `Arc` rather than an owned `CudaSlice`.
+    inner: std::sync::Arc<CudaSlice<u8>>,
+    /// Byte offset of this storage's first byte inside `inner`.
+    offset: usize,
+    /// Logical bytes (what the tensor needs).
     len: usize,
+    /// Bytes this range owns in the allocation, including `MATRIX_ROW_PADDING` - what the kernels may touch.
+    allocated: usize,
+}
+
+impl PaddedCudaSlice {
+    /// The whole range this storage owns, padding included: what the kernels are handed.
+    fn view(&self) -> cudarc::driver::CudaView<'_, u8> {
+        self.inner.slice(self.offset..self.offset + self.allocated)
+    }
+
+    /// The logical bytes only.
+    fn view_data(&self) -> cudarc::driver::CudaView<'_, u8> {
+        self.inner.slice(self.offset..self.offset + self.len)
+    }
+
+    fn stream(&self) -> &std::sync::Arc<cudarc::driver::CudaStream> {
+        self.inner.stream()
+    }
+
+    /// The device pointer of this storage's first byte, and the guards that keep it alive.
+    fn device_ptr<'a>(
+        &'a self,
+        stream: &'a std::sync::Arc<cudarc::driver::CudaStream>,
+    ) -> (u64, cudarc::driver::SyncOnDrop<'a>) {
+        let (ptr, guard) = self.inner.device_ptr(stream);
+        (ptr + self.offset as u64, guard)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -144,8 +177,9 @@ fn dequantize_f32(
     };
 
     if is_k {
+        let data_view = data.view();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&data_view);
         builder.arg(&dst);
         unsafe { builder.launch(cfg) }.w()?;
     } else {
@@ -153,8 +187,9 @@ fn dequantize_f32(
             GgmlDType::Q5_0 | GgmlDType::Q5_1 => elem_count,
             _ => elem_count / 32,
         };
+        let data_view = data.view();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&data_view);
         builder.arg(&dst);
         barg!(builder, nb32 as i32);
         unsafe { builder.launch(cfg) }.w()?;
@@ -204,8 +239,9 @@ fn dequantize_f16(
     };
 
     if is_k {
+        let data_view = data.view();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&data_view);
         builder.arg(&dst);
         unsafe { builder.launch(cfg) }.w()?;
     } else {
@@ -213,8 +249,9 @@ fn dequantize_f16(
             GgmlDType::Q5_0 | GgmlDType::Q5_1 => elem_count,
             _ => elem_count / 32,
         };
+        let data_view = data.view();
         let mut builder = func.builder();
-        builder.arg(&data.inner);
+        builder.arg(&data_view);
         builder.arg(&dst);
         barg!(builder, nb32 as i32);
         unsafe { builder.launch(cfg) }.w()?;
@@ -306,8 +343,9 @@ fn get_rows(
     };
     let row_stride = hidden * dtype.type_size() / dtype.block_size();
 
+    let data_view = data.view();
     let mut builder = func.builder();
-    builder.arg(&data.inner);
+    builder.arg(&data_view);
     builder.arg(ids);
     builder.arg(&dst);
     barg!(builder, hidden as i64, row_stride);
@@ -352,8 +390,9 @@ fn dequantize_mul_mat_vec(
         shared_mem_bytes: 0,
     };
 
+    let data_view = data.view();
     let mut builder = func.builder();
-    builder.arg(&data.inner);
+    builder.arg(&data_view);
     builder.arg(y);
     builder.arg(&dst);
     barg!(builder, ncols as i32, nrows as i32);
@@ -416,8 +455,9 @@ fn mul_mat_vec_via_q8_1(
         shared_mem_bytes: 0,
     };
 
+    let data_view = data.view();
     let mut builder = func.builder();
-    builder.arg(&data.inner);
+    builder.arg(&data_view);
     builder.arg(&y_q8_1);
     builder.arg(&dst);
     barg!(
@@ -485,8 +525,9 @@ fn mul_mat_via_q8_1(
         shared_mem_bytes: 0,
     };
 
+    let data_view = data.view();
     let mut builder = func.builder();
-    builder.arg(/* vx */ &data.inner);
+    builder.arg(/* vx */ &data_view);
     builder.arg(/* vy */ &y_q8_1);
     builder.arg(/* dst */ &dst);
     barg!(
@@ -604,7 +645,7 @@ impl QCudaStorage {
             let input_storage = input.as_cuda_slice::<f32>()?;
             let ids_storage = ids.as_cuda_slice::<u32>()?;
             indexed_moe_forward_fused_q8_1_input(
-                &self.data.inner.slice(0..),
+                &self.data.view(),
                 self_shape, //[num_experts, n, k]
                 self.dtype(),
                 input_storage,
@@ -621,6 +662,43 @@ impl QCudaStorage {
         }
     }
 
+    /// A storage over a range of an existing allocation.
+    ///
+    /// No copy and no ownership: the returned storage keeps `slab`'s `CudaSlice` alive through an `Arc`, but
+    /// dropping it frees nothing, and every read or write goes to the slab's bytes at `offset`. `dtype` is
+    /// independent of the slab's own dtype - the slab is just bytes - which is what lets a range that held one
+    /// layer's experts be handed to another layer, or to a buffer of a different quantised type entirely.
+    ///
+    /// `el_count` is the number of weights this storage holds, in `dtype`'s elements, exactly as [`Self::zeros`]
+    /// takes it; the range must fit inside the slab.
+    pub fn borrow_from(
+        slab: &Self,
+        offset: usize,
+        el_count: usize,
+        dtype: GgmlDType,
+        device: &CudaDevice,
+    ) -> Result<Self> {
+        let size_in_bytes = ceil_div(el_count, dtype.block_size()) * dtype.type_size();
+        let padded_size_in_bytes =
+            ceil_div(el_count + MATRIX_ROW_PADDING, dtype.block_size()) * dtype.type_size();
+        let available = slab.storage_size_in_bytes();
+        if offset + padded_size_in_bytes > available {
+            crate::bail!(
+                "borrow of {padded_size_in_bytes} bytes at {offset} does not fit in a {available}-byte slab"
+            );
+        }
+        Ok(QCudaStorage {
+            data: PaddedCudaSlice {
+                inner: std::sync::Arc::clone(&slab.data.inner),
+                offset: slab.data.offset + offset,
+                len: size_in_bytes,
+                allocated: padded_size_in_bytes,
+            },
+            dtype,
+            device: device.clone(),
+        })
+    }
+
     pub fn zeros(device: &CudaDevice, el_count: usize, dtype: GgmlDType) -> Result<Self> {
         let size_in_bytes = ceil_div(el_count, dtype.block_size()) * dtype.type_size();
         let padded_size_in_bytes =
@@ -628,8 +706,10 @@ impl QCudaStorage {
         let inner = device.alloc_zeros::<u8>(padded_size_in_bytes)?;
         Ok(QCudaStorage {
             data: PaddedCudaSlice {
-                inner,
+                inner: std::sync::Arc::new(inner),
+                offset: 0,
                 len: size_in_bytes,
+                allocated: padded_size_in_bytes,
             },
             device: device.clone(),
             dtype,
@@ -672,7 +752,7 @@ impl QCudaStorage {
 
         let buffer = self
             .device
-            .clone_dtoh(&self.data.inner.slice(..self.data.len))?;
+            .clone_dtoh(&self.data.view_data())?;
         let mut out = vec![0.0; elem_count];
         let block_len = elem_count / self.dtype.block_size();
         match self.dtype {
@@ -736,8 +816,10 @@ impl QCudaStorage {
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
-            inner,
+            inner: std::sync::Arc::new(inner),
+            offset: 0,
             len: data.len(),
+            allocated: padded_len,
         };
         Ok(())
     }
@@ -764,8 +846,10 @@ impl QCudaStorage {
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
-            inner,
+            inner: std::sync::Arc::new(inner),
+            offset: 0,
             len: data.len(),
+            allocated: padded_len,
         };
         Ok(())
     }
@@ -793,8 +877,10 @@ impl QCudaStorage {
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
-            inner,
+            inner: std::sync::Arc::new(inner),
+            offset: 0,
             len: data.len(),
+            allocated: padded_len,
         };
         Ok(())
     }
@@ -817,10 +903,17 @@ impl QCudaStorage {
         self.device
             .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
         self.data = PaddedCudaSlice {
-            inner,
+            inner: std::sync::Arc::new(inner),
+            offset: 0,
             len: data.len(),
+            allocated: padded_len,
         };
         Ok(())
+    }
+
+    /// Bytes this storage owns in the allocation, padding included: what the slab's cursor advances by.
+    pub fn allocated_bytes(&self) -> usize {
+        self.data.allocated
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
@@ -898,19 +991,20 @@ impl QCudaStorage {
     pub fn data(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.data.len];
         self.device
-            .memcpy_dtoh(&self.data.inner.slice(..self.data.len), &mut out)?;
+            .memcpy_dtoh(&self.data.view_data(), &mut out)?;
         Ok(out)
     }
 
     pub fn device_ptr(&self) -> Result<*const u8> {
-        Ok(self.data.inner.device_ptr(self.data.inner.stream()).0 as *const u8)
+        Ok(self.data.device_ptr(self.data.stream()).0 as *const u8)
     }
 
     pub fn device_ptr_with_guard<'a>(
         &'a self,
         stream: &'a CudaStream,
     ) -> Result<(*const u8, SyncOnDrop<'a>)> {
-        let (ptr, guard) = self.data.inner.device_ptr(stream);
+        let _ = stream;
+        let (ptr, guard) = self.data.device_ptr(self.data.stream());
         Ok((ptr as *const u8, guard))
     }
 }
@@ -1017,8 +1111,10 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
     Ok(QStorage::Cuda(QCudaStorage {
         data: PaddedCudaSlice {
-            inner,
+            inner: std::sync::Arc::new(inner),
+            offset: 0,
             len: data.len(),
+            allocated: padded_len,
         },
         device: device.clone(),
         dtype,
